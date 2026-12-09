@@ -1,0 +1,7 @@
+{
+  "upstream": "",
+  "userAgent": "deepseek-harness/0.2.2-rc.5 (Windows)",
+  "maxRuns": 99,
+  "proxyPort": 8787,
+  "uiPort": 8788
+}

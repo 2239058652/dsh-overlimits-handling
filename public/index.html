@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta
+      name="description"
+      content="LongRun Proxy：在本机把溢出的 assistant runs 无损折叠进第 99 轮，供兼容 Responses API 的客户端使用。"
+    >
+    <title>LongRun Proxy · 长会话代理</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <a class="skip-link" href="#main">跳到主要内容</a>
+
+    <div class="app-shell">
+      <aside class="rail">
+        <a class="brand" href="#top" aria-label="LongRun Proxy 首页">
+          <svg class="brand-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M5 9.5h14.5a4.75 4.75 0 0 1 0 9.5H10" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+            <path d="M5 24h11" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+            <path d="m13 5.5-4.5 4L13 13" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/>
+            <circle cx="25" cy="23.5" r="2.5" stroke="currentColor" stroke-width="1.4"/>
+          </svg>
+          <span class="brand-word">
+            <span class="brand-name">LongRun</span>
+            <span class="brand-sub">Responses Proxy</span>
+          </span>
+        </a>
+
+        <div class="rail-state" id="rail-state">
+          <span class="led" id="rail-led"></span>
+          <span id="rail-state-text">正在连接</span>
+        </div>
+
+        <nav class="rail-nav" aria-label="页面导航">
+          <a href="#setup"><span>连接上游</span></a>
+          <a href="#selftest"><span>本地自检</span></a>
+          <a href="#requests"><span>请求记录</span></a>
+          <a href="#boundary"><span>使用边界</span></a>
+        </nav>
+
+        <div class="rail-note">
+          <p class="rail-note-title">本地回路</p>
+          <p>只监听 <code>127.0.0.1</code>。API key 不经过控制台，也不会写入配置。</p>
+        </div>
+
+        <div class="rail-foot">
+          <span>v<span data-version>1.0.0</span></span>
+          <span>no telemetry</span>
+        </div>
+      </aside>
+
+      <main id="main">
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="topbar-label">控制台</span>
+            <span class="topbar-rule" aria-hidden="true"></span>
+            <span class="topbar-state" id="topbar-state">未配置上游</span>
+          </div>
+          <div class="topbar-right">
+            <a href="#boundary" class="text-link">使用边界</a>
+            <button class="button button-quiet button-small" id="refresh-button" type="button">刷新</button>
+          </div>
+        </header>
+
+        <section class="hero" id="top">
+          <div class="hero-copy">
+            <p class="kicker">本地 Responses 工具</p>
+            <h1>
+              <span class="hero-line">把长会话，</span>
+              <span class="hero-line">折叠进第 <span class="hero-number js-max-runs">99</span> 轮。</span>
+            </h1>
+            <p class="lede">
+              溢出的 assistant runs 会变成连续的 assistant 消息，接在第 99 轮之后。正文逐字保留，前 99 轮不重排，缓存前缀保持稳定。
+            </p>
+            <div class="hero-actions">
+              <a class="button button-primary" href="#setup">配置上游</a>
+              <button class="button button-ghost" type="button" id="hero-test-button">运行本地自检</button>
+            </div>
+            <ul class="constraints" aria-label="投影约束">
+              <li>不摘要</li>
+              <li>不裁剪</li>
+              <li>不压缩</li>
+              <li>不改磁盘会话日志</li>
+            </ul>
+          </div>
+
+          <figure class="gauge-panel" aria-labelledby="gauge-title">
+            <figcaption class="gauge-head">
+              <span id="gauge-title">Run ledger</span>
+              <span class="gauge-count" id="gauge-count">100 → 99</span>
+            </figcaption>
+            <svg
+              id="run-gauge"
+              viewBox="0 0 420 210"
+              role="img"
+              aria-label="100 个 assistant run 的刻度，超过第 99 轮的部分折叠回第 99 轮"
+            ></svg>
+            <div class="gauge-legend">
+              <span><i class="legend-line native"></i>原生前缀 <b id="gauge-native-count">99</b></span>
+              <span><i class="legend-line folded"></i>折叠后缀 <b id="gauge-folded-count">1+</b></span>
+            </div>
+            <p class="gauge-note">超过阈值的 item 不改写正文，只改变它在请求里的角色与边界。run 计数停在阈值，不再增长。</p>
+          </figure>
+        </section>
+
+        <section class="stat-strip" aria-label="运行统计">
+          <div class="stat">
+            <span class="stat-label">最近原始 runs</span>
+            <strong id="stat-original">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">最近发送 runs</span>
+            <strong id="stat-projected">—</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">已投影请求</span>
+            <strong id="stat-projected-requests">0</strong>
+          </div>
+          <div class="stat">
+            <span class="stat-label">累计请求</span>
+            <strong id="stat-total">0</strong>
+          </div>
+        </section>
+
+        <section class="section split-section" id="setup">
+          <div class="setup-block">
+            <div class="section-heading">
+              <p class="section-label">连接</p>
+              <h2>连接上游</h2>
+              <p>填写你要使用的 API 根地址。代理只重写 Responses 请求中的 input 结构，认证头由客户端原样带来。</p>
+            </div>
+
+            <form id="config-form" novalidate>
+              <div class="field">
+                <label for="input-upstream">上游 Base URL</label>
+                <input
+                  id="input-upstream"
+                  name="upstream"
+                  type="url"
+                  placeholder="https://your-api.example"
+                  autocomplete="off"
+                  spellcheck="false"
+                >
+                <p class="field-hint">可带路径前缀，例如 <code>https://host/v1</code>；不要填写密钥。</p>
+              </div>
+
+              <div class="field-row">
+                <div class="field field-grow">
+                  <label for="input-user-agent">User-Agent 覆写</label>
+                  <input
+                    id="input-user-agent"
+                    name="userAgent"
+                    type="text"
+                    placeholder="留空则透传客户端 UA"
+                    autocomplete="off"
+                    spellcheck="false"
+                  >
+                  <p class="field-hint">上游有 UA 白名单时填写允许的 product/version。</p>
+                </div>
+                <div class="field field-runs">
+                  <label for="input-max-runs">最大 assistant runs</label>
+                  <input id="input-max-runs" name="maxRuns" type="number" min="1" max="999" step="1" inputmode="numeric">
+                  <p class="field-hint">默认 99。</p>
+                </div>
+              </div>
+
+              <div class="form-footer">
+                <button class="button button-primary" type="submit" id="save-button">保存设置</button>
+                <span class="save-status" id="save-status" role="status">尚未保存</span>
+              </div>
+            </form>
+          </div>
+
+          <aside class="guide-block" id="guide">
+            <div class="section-heading">
+              <p class="section-label">接入</p>
+              <h2>把 Harness 指向本地</h2>
+            </div>
+
+            <ol class="steps">
+              <li>
+                <span class="step-number">1</span>
+                <div><strong>保存上游</strong><p>保存后立即生效，不需要重启代理。</p></div>
+              </li>
+              <li>
+                <span class="step-number">2</span>
+                <div><strong>改 baseURL</strong><p>在 Harness 的 provider 配置中，把 baseURL 改成本地代理地址。</p></div>
+              </li>
+              <li>
+                <span class="step-number">3</span>
+                <div><strong>保留凭据</strong><p>API key 继续放在 Harness 的凭据里，不要填进这里。</p></div>
+              </li>
+            </ol>
+
+            <div class="code-card">
+              <div class="code-head">
+                <span>provider 片段</span>
+                <button class="copy-button" type="button" data-copy-target="harness-snippet">复制</button>
+              </div>
+              <pre id="harness-snippet">baseURL: http://127.0.0.1:8787/v1
+api: openai-responses</pre>
+            </div>
+
+            <div class="endpoint-row">
+              <span>本地代理</span>
+              <code id="proxy-url">http://127.0.0.1:8787/v1</code>
+              <button class="copy-button" type="button" data-copy-target="proxy-url">复制</button>
+            </div>
+            <p class="field-hint">当前上游：<span id="upstream-display">未配置</span></p>
+          </aside>
+        </section>
+
+        <section class="section" id="selftest">
+          <div class="test-layout">
+            <div class="section-heading test-heading">
+              <p class="section-label">本地验证</p>
+              <h2>先自检，再接入。</h2>
+              <p>在本地构造 100 轮纯文本和 100 轮工具调用，检查条目数量、原生前缀和正文顺序。不会发出网络请求。</p>
+              <button class="button button-primary" type="button" id="self-test-button">运行自检</button>
+            </div>
+
+            <div class="test-readout" aria-live="polite">
+              <div class="test-readout-head">
+                <span class="badge badge-neutral" id="self-test-badge">未运行</span>
+                <span class="test-time" id="self-test-time"></span>
+              </div>
+              <p class="test-summary" id="self-test-summary">运行后显示 100 → 99 的投影结果。</p>
+              <div class="test-cases" id="test-cases"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="section" id="requests">
+          <div class="section-head">
+            <div class="section-heading">
+              <p class="section-label">元数据</p>
+              <h2>请求记录</h2>
+              <p>只记录 runs、状态、耗时和字节数。不记录正文、请求头或密钥。</p>
+            </div>
+            <button class="button button-quiet button-small" type="button" id="clear-events">清空记录</button>
+          </div>
+
+          <div class="table-wrap">
+            <table class="log-table">
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">路径</th>
+                  <th scope="col">Runs</th>
+                  <th scope="col">状态</th>
+                  <th scope="col">耗时</th>
+                  <th scope="col">字节</th>
+                </tr>
+              </thead>
+              <tbody id="event-rows"></tbody>
+            </table>
+            <div class="empty-state" id="empty-state">
+              <p>还没有请求。</p>
+              <p>保存上游配置后，从 Harness 发起一次对话；这里会出现不含正文的请求摘要。</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="boundary" id="boundary">
+          <div class="boundary-head">
+            <p class="section-label">范围</p>
+            <h2>它不解决什么</h2>
+            <p>这个工具只处理 assistant run 的结构限制。它不会让上下文变短，也不会改变上游的计费、配额或授权。</p>
+          </div>
+          <div class="boundary-grid">
+            <div>
+              <h3>上下文窗口</h3>
+              <p>token 总数不会因为投影而减少。遇到 <code>context_length_exceeded</code>，仍需使用服务方允许的压缩、新会话或更大窗口模型。</p>
+            </div>
+            <div>
+              <h3>会话轮次与计费</h3>
+              <p>投影只改变请求形状，不绕过其他限制。上游返回的 <code>session_turn_limit_exceeded</code> 等错误会原样显示在记录里。</p>
+            </div>
+            <div>
+              <h3>授权与条款</h3>
+              <p>仅用于你拥有或获授权的 API。使用前确认服务方允许请求重写；不要把 API key 放进控制台、配置或日志。</p>
+            </div>
+          </div>
+        </section>
+
+        <footer class="footer">
+          <span>LongRun Proxy</span>
+          <span>localhost only</span>
+          <span>不保存密钥</span>
+        </footer>
+      </main>
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "longrun-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Responses run projection proxy with a browser control panel.",
+  "scripts": {
+    "start": "node app/server.mjs --open",
+    "verify": "node verify.mjs",
+    "test": "node --test test/app.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,11 @@
+# Local configuration may contain the operator's upstream URL; never publish it.
+config.json
+
+# Personal launcher notes and machine-specific paths.
+启动.txt
+
+# Portable Node.js runtime binary (91 MB); download or install Node.js 20+ instead.
+runtime/node.exe
+
+# Logs and local artifacts.
+*.log

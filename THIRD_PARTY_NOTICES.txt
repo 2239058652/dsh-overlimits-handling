@@ -1,0 +1,13 @@
+LongRun Proxy — third-party notices
+
+This package bundles Node.js v24.14.0 (Windows x64) as runtime/node.exe.
+
+Node.js is Copyright Node.js contributors. All rights reserved.
+Node.js is licensed under the MIT license, with additional third-party
+licenses for components included in the Node.js distribution.
+
+The complete Node.js license and third-party notices are included at:
+  runtime/LICENSE
+
+The application code in app/, public/, start.cmd, verify.mjs and this
+README does not require any additional npm packages.
