@@ -19,6 +19,43 @@ const ASSISTANT_CONTENT_TYPES = new Set([
   "refusal",
 ]);
 
+/**
+ * Content block types that carry plain text and can be re-encoded losslessly.
+ *
+ * Anything else (images, audio, files) must keep its original reference; turning
+ * it into a JSON string would drop the structure the upstream API validates.
+ */
+const TEXT_CONTENT_TYPES = new Set([
+  "input_text",
+  "output_text",
+  "refusal",
+  "text",
+]);
+
+/**
+ * Content block types that are only valid on the user side.
+ *
+ * `input_image` / `input_audio` / `input_file` cannot appear in an assistant
+ * message, so a folded item carrying one must stay native instead of being
+ * rewritten into an assistant message.
+ */
+const USER_SIDE_CONTENT_TYPES = new Set([
+  "input_image",
+  "input_audio",
+  "input_file",
+]);
+
+/** Fields already spelled out in the human-readable history marker. */
+const MESSAGE_REPRESENTED_KEYS = new Set(["type", "role", "content"]);
+const TOOL_CALL_REPRESENTED_KEYS = new Set([
+  "type",
+  "call_id",
+  "name",
+  "arguments",
+  "input",
+]);
+const TOOL_OUTPUT_REPRESENTED_KEYS = new Set(["type", "call_id", "output"]);
+
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -96,6 +133,25 @@ function findMatchingCall(input, output, beforeIndex) {
   return -1;
 }
 
+function findMatchingOutput(input, call, afterIndex) {
+  if (!isObject(call) || typeof call.call_id !== "string") {
+    return -1;
+  }
+
+  for (let index = afterIndex + 1; index < input.length; index += 1) {
+    const item = input[index];
+    if (
+      isObject(item) &&
+      TOOL_OUTPUT_ITEM_TYPES.has(item.type) &&
+      item.call_id === call.call_id
+    ) {
+      return index;
+    }
+  }
+
+  return -1;
+}
+
 function findLastAssistantIndex(input) {
   for (let index = input.length - 1; index >= 0; index -= 1) {
     if (isAssistantItem(input[index])) {
@@ -148,6 +204,46 @@ function findAssistantRunStart(input, lastAssistantIndex) {
     start -= 1;
   }
   return start;
+}
+
+/**
+ * Keep tool calls that never received an output native.
+ *
+ * A call with no matching output is an unfinished tool turn. Textualising it
+ * drops the call structure the client is still expecting, so the item and its
+ * pairing stay native. Completed calls (call plus output) are unaffected.
+ */
+function findUnfinishedToolCallIndices(input, foldStart) {
+  const preserved = new Set();
+  for (let index = foldStart; index < input.length; index += 1) {
+    const item = input[index];
+    if (!isObject(item) || !TOOL_CALL_ITEM_TYPES.has(item.type)) {
+      continue;
+    }
+    if (findMatchingOutput(input, item, index) < 0) {
+      preserved.add(index);
+    }
+  }
+  return preserved;
+}
+
+/**
+ * Render a user-side-only block as text that keeps every original field.
+ *
+ * `input_image` / `input_audio` / `input_file` are invalid inside an assistant
+ * message, but keeping the whole message native would leave a run breaker in
+ * the middle of the folded region and make the run count rebound. So the block
+ * is described in text — the reference (`image_url`, `file_id`, …) stays
+ * recoverable — and the message still folds like any other.
+ */
+function userSideBlockAsText(block) {
+  const kind =
+    block.type === "input_image"
+      ? "image"
+      : block.type === "input_audio"
+        ? "audio"
+        : "file";
+  return `[history:${kind} reference] ${JSON.stringify(block)}`;
 }
 
 function findProjectionBoundary(input, maxRuns) {
@@ -212,6 +308,17 @@ function contentBlockForLosslessText(text) {
   return { type: "output_text", text };
 }
 
+/**
+ * Keep a non-text content block (image, audio, file) structurally intact.
+ *
+ * `projectContentBlock` used to JSON-stringify such blocks, which silently
+ * turned an image reference into text. Returning a clone keeps the original
+ * part — and its reference to the attachment — byte for byte.
+ */
+function keepNonTextBlock(block) {
+  return clone(block);
+}
+
 function projectContentBlock(block) {
   if (typeof block === "string") {
     return contentBlockForLosslessText(block);
@@ -233,6 +340,17 @@ function projectContentBlock(block) {
     return clone(block);
   }
 
+  // A user-side-only block cannot live in an assistant message, so it becomes a
+  // text reference that keeps every original field.
+  if (USER_SIDE_CONTENT_TYPES.has(block.type)) {
+    return contentBlockForLosslessText(userSideBlockAsText(block));
+  }
+
+  // Other non-text payloads keep their original structure instead of being encoded.
+  if (!TEXT_CONTENT_TYPES.has(block.type)) {
+    return keepNonTextBlock(block);
+  }
+
   return contentBlockForLosslessText(JSON.stringify(block));
 }
 
@@ -249,14 +367,64 @@ function projectContent(content) {
     return [];
   }
 
+  if (isObject(content) && typeof content.type === "string") {
+    return [projectContentBlock(content)];
+  }
+
   return [contentBlockForLosslessText(JSON.stringify(content))];
 }
 
-function toAssistantMessage(item) {
+/** Extra fields worth keeping when an item is folded into history text. */
+function remainingFieldsOf(item, represented) {
+  const rest = {};
+  for (const [key, value] of Object.entries(item)) {
+    if (!represented.has(key) && value !== undefined) {
+      rest[key] = value;
+    }
+  }
+  return Object.keys(rest).length > 0 ? rest : null;
+}
+
+function describeOrigin(item) {
+  const kind =
+    item.type === undefined || item.type === "message"
+      ? "message"
+      : String(item.type);
+  return item.role === undefined ? kind : `${item.role} ${kind}`;
+}
+
+/**
+ * History marker that names the original role and item type.
+ *
+ * Without it, a folded user message was indistinguishable from assistant text,
+ * so the model could not tell a past user instruction from its own earlier
+ * statement. The marker is one short line; the body stays verbatim.
+ */
+function originLabel(item) {
+  return `[history:${describeOrigin(item)}]`;
+}
+
+function toAssistantMessage(item, markOrigin) {
   const projected = clone(item);
+  const content = projectContent(item.content);
   projected.role = "assistant";
-  projected.content = projectContent(item.content);
+  projected.content = content;
   delete projected.id;
+
+  const extra = [];
+  if (markOrigin) {
+    extra.push(contentBlockForLosslessText(originLabel(item)));
+  }
+  const rest = remainingFieldsOf(item, MESSAGE_REPRESENTED_KEYS);
+  if (rest !== null) {
+    extra.push(
+      contentBlockForLosslessText(`${originLabel(item)} fields=${JSON.stringify(rest)}`),
+    );
+  }
+  if (extra.length > 0) {
+    projected.content = [...content, ...extra];
+  }
+
   return projected;
 }
 
@@ -298,28 +466,59 @@ function toAssistantToolCall(item) {
   const argumentText =
     typeof rawArguments === "string" ? rawArguments : JSON.stringify(rawArguments ?? "");
 
+  const content = [
+    contentBlockForLosslessText(toolCallLabel(item)),
+    { type: "output_text", text: argumentText },
+  ];
+
+  const rest = remainingFieldsOf(item, TOOL_CALL_REPRESENTED_KEYS);
+  if (rest !== null) {
+    content.push(
+      contentBlockForLosslessText(
+        `${originLabel(item)} fields=${JSON.stringify(rest)}`,
+      ),
+    );
+  }
+
   return {
     role: "assistant",
     type: "message",
-    content: [
-      contentBlockForLosslessText(toolCallLabel(item)),
-      { type: "output_text", text: argumentText },
-    ],
+    content,
   };
 }
 
 function toAssistantToolOutput(item) {
+  const content = [
+    contentBlockForLosslessText(toolOutputLabel(item)),
+    ...projectContent(item.output),
+  ];
+
+  const rest = remainingFieldsOf(item, TOOL_OUTPUT_REPRESENTED_KEYS);
+  if (rest !== null) {
+    content.push(
+      contentBlockForLosslessText(
+        `${originLabel(item)} fields=${JSON.stringify(rest)}`,
+      ),
+    );
+  }
+
   return {
     role: "assistant",
     type: "message",
-    content: [
-      contentBlockForLosslessText(toolOutputLabel(item)),
-      ...projectContent(item.output),
-    ],
+    content,
   };
 }
 
-function projectSuffixItem(item) {
+/**
+ * Fold one item that falls inside the folded region.
+ *
+ * @param item - The original item.
+ * @param foldEncryptedReasoning - When true, an encrypted reasoning item is
+ *   textualised like its paired call instead of staying native. This keeps the
+ *   invariant "never split reasoning from its call": both sides end up folded,
+ *   so no native reasoning is left next to a textualised call.
+ */
+function projectSuffixItem(item, foldEncryptedReasoning) {
   if (!isObject(item)) {
     return clone(item);
   }
@@ -333,7 +532,11 @@ function projectSuffixItem(item) {
   }
 
   if (item.type === "reasoning") {
-    if (typeof item.encrypted_content === "string" && item.encrypted_content.length > 0) {
+    if (
+      !foldEncryptedReasoning &&
+      typeof item.encrypted_content === "string" &&
+      item.encrypted_content.length > 0
+    ) {
       const projected = clone(item);
       delete projected.id;
       return projected;
@@ -342,11 +545,15 @@ function projectSuffixItem(item) {
   }
 
   if ((item.type === undefined || item.type === "message") && item.role === "assistant") {
-    return toAssistantMessage(item);
+    // The folded item is already an assistant message, so a history marker would
+    // only be redundant.
+    return toAssistantMessage(item, false);
   }
 
   if (isRunBreaker(item)) {
-    return toAssistantMessage(item);
+    // Past user/system/developer turns carry their original role in the marker;
+    // otherwise they read as if the assistant had said them.
+    return toAssistantMessage(item, true);
   }
 
   return clone(item);
@@ -382,7 +589,7 @@ export function getProjectionInfo(input, options = {}) {
     };
   }
 
-  const projected = projectInput(input, { maxRuns });
+  const projected = projectInput(input, options);
   return {
     changed: true,
     originalRuns,
@@ -407,17 +614,23 @@ export function projectInput(input, options = {}) {
 
   const maxRuns = options.maxRuns ?? 99;
   const boundary = findProjectionBoundary(input, maxRuns);
+  const foldEncryptedReasoning = options.foldEncryptedReasoningWithCall === true;
 
   if (!boundary) {
     return clone(input);
   }
 
   const preserved = findPreservedTrailingIndices(input, boundary.foldStart);
+  // Unfinished tool calls are an existing gap: they were textualised before, so
+  // keeping them native only adds coverage and cannot change completed history.
+  for (const index of findUnfinishedToolCallIndices(input, boundary.foldStart)) {
+    preserved.add(index);
+  }
 
   return input.map((item, index) =>
     index < boundary.foldStart || preserved.has(index)
       ? clone(item)
-      : projectSuffixItem(item),
+      : projectSuffixItem(item, foldEncryptedReasoning),
   );
 }
 

@@ -9,6 +9,9 @@
 - 只处理 `POST .../responses`，其他路径原样转发。
 - 前 99 轮 assistant run 保持原生、顺序不变；超出的部分转换成连续的 assistant 消息，接在同一轮之后。
 - 不摘要、不裁剪、不压缩；原文、工具参数、工具输出都逐字保留，按原顺序编码。
+- 折叠后的历史会带上来源标识（如 `[history:user message]`），因此模型仍能区分历史用户要求、助手陈述和工具证据；工具调用/输出保留 `call_id`、`name`、`arguments`/`input`、`output` 等关键字段。
+- 图片、音频、文件等非文本内容块保持原始结构，不会被编码成文本字符串。
+- 未完成的工具调用（没有对应 output）保持原生，避免把仍在进行的工具回合拆成文本。
 - 保留最新的用户提示词或当前工具回合为原生结构，避免孤立的 tool call / output。
 - 透传 SSE 流、认证头和响应头；只覆盖 User-Agent（可留空）。
 - 控制台只记录元数据（runs、状态、耗时、字节数），不记录正文、请求头或密钥。
@@ -66,7 +69,8 @@ providers:
   "userAgent": "deepseek-harness/0.2.2-rc.5 (Windows)",
   "maxRuns": 99,
   "proxyPort": 8787,
-  "uiPort": 8788
+  "uiPort": 8788,
+  "foldEncryptedReasoningWithCall": false
 }
 ```
 
@@ -74,7 +78,8 @@ providers:
 - `userAgent`：空字符串表示透传客户端 UA。
 - `maxRuns`：折叠阈值，1–999 的整数；默认 99。
 - `proxyPort` / `uiPort`：代理和控制台端口；修改后需要重启 `start.cmd`。两个端口不能相同。
-- 也支持同名环境变量：`LONGRUN_UPSTREAM`、`LONGRUN_USER_AGENT`、`LONGRUN_MAX_RUNS`、`LONGRUN_PROXY_PORT`、`LONGRUN_UI_PORT`、`LONGRUN_CONFIG`。
+- `foldEncryptedReasoningWithCall`：布尔值，默认 `false`。`false` 时保持 1.0.0 行为——折叠区内的加密 reasoning 条目保持原生，可能与其文本化的配对调用处于不同形态。设为 `true` 时，加密 reasoning 会连同配对工具调用一起折叠成历史文本，消除这种混合形态。该开关不改变 runs 数与折叠边界。控制台没有对应输入框，直接改 `config.json` 后重启即可。
+- 也支持同名环境变量：`LONGRUN_UPSTREAM`、`LONGRUN_USER_AGENT`、`LONGRUN_MAX_RUNS`、`LONGRUN_PROXY_PORT`、`LONGRUN_UI_PORT`、`LONGRUN_FOLD_ENCRYPTED_REASONING`、`LONGRUN_CONFIG`。`LONGRUN_FOLD_ENCRYPTED_REASONING` 接受 `true/false`、`1/0`、`yes/no`、`on/off`。
 
 上游地址不能包含账号密码、查询参数或锚点；路径前缀可以保留。
 
@@ -86,7 +91,9 @@ providers:
 - 发送 run 数是否降到当前阈值（默认 99）；
 - 条目数量是否保持不变；
 - 前 99 轮前缀是否原样保留；
-- 所有正文文本是否按原顺序出现。
+- 正文以及工具参数（`arguments`/`input`）和工具输出（`output`）是否按原顺序出现。
+
+自检还包含一个负向用例：故意篡改工具参数后必须判定为失败，以证明载荷校验确实生效，而不是只校验 `text` 字段。
 
 也可以在命令行运行：
 
@@ -96,7 +103,7 @@ runtime\node.exe verify.mjs 99
 runtime\node.exe --test test\app.test.mjs
 ```
 
-应看到 `ALL PASS`，以及 6 个通过的接口/投影测试。
+应看到 `ALL PASS`，以及 16 个通过的接口/投影测试。
 
 ## 故障排查
 
@@ -176,3 +183,19 @@ longrun-proxy/
 LongRun Proxy 是一个请求结构兼容层，不是“破解”或“无限配额”工具。它只把超过阈值的 assistant runs 改写成同一轮的连续内容，从而让某些兼容 Responses 的客户端继续工作。它不会改变上游看到的 token 数，也不会改变计费。
 
 在使用或分发前，请确认你有权向目标 API 发送这种重写后的请求，并遵守服务方条款。如果服务方明确禁止请求重写，请改用服务方提供的长上下文、批量或会话管理方案。
+
+## 可选：加密推理随配对调用一起折叠
+
+默认行为与 1.0.0 完全一致（`foldEncryptedReasoningWithCall: false`）。默认情况下，折叠区内的 `encrypted_content` reasoning 条目保持原生，而它的配对工具调用会被转成文本，两者处于不同形态。
+
+若你的上游要求 reasoning 必须与产生它的工具调用保持同一形态，可在 `config.json` 中设置：
+
+```json
+{ "foldEncryptedReasoningWithCall": true }
+```
+
+开启后，加密 reasoning 条目会**连同配对调用一起折叠**成历史文本，折叠区内不再残留原生 reasoning，从而消除「原生 reasoning + 文本化调用」的混合形态。
+
+该开关**不改变折叠边界**：同一请求在开启与关闭时，`maxRuns`、实际 runs 数与 `foldStart` 完全一致。控制台没有对应输入框，修改后重启 `start.cmd` 生效。
+
+也可以用环境变量启用：`LONGRUN_FOLD_ENCRYPTED_REASONING=true`。

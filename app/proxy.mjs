@@ -258,7 +258,11 @@ export function createProxyServer({
         }
 
         originalRuns = countAssistantRuns(payload.input);
-        const projected = projectRequest(payload, { maxRuns: config.maxRuns });
+        const projected = projectRequest(payload, {
+          maxRuns: config.maxRuns,
+          foldEncryptedReasoningWithCall:
+            config.foldEncryptedReasoningWithCall === true,
+        });
         projectedRuns = countAssistantRuns(projected.input);
         outgoingBody = Buffer.from(JSON.stringify(projected));
         projectedBytes = outgoingBody.length;

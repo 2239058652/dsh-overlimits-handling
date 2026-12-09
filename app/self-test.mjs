@@ -41,33 +41,42 @@ function toolHistory(rounds) {
   return input;
 }
 
-function collectTextBlocks(value, output = []) {
+/**
+ * Keys whose string values are history payload the projection must not lose.
+ *
+ * The original collector only read `text`, but tool fixtures carry their data
+ * in `arguments` / `input` / `output`, so the tool case passed vacuously: there
+ * was nothing to collect. Naming the payload keys makes the check real.
+ */
+const PAYLOAD_KEYS = new Set(["text", "arguments", "input", "output"]);
+
+function collectPayloads(value, output = []) {
   if (Array.isArray(value)) {
     for (const entry of value) {
-      collectTextBlocks(entry, output);
+      collectPayloads(entry, output);
     }
   } else if (value !== null && typeof value === "object") {
     for (const [key, entry] of Object.entries(value)) {
-      if (key === "text" && typeof entry === "string") {
+      if (PAYLOAD_KEYS.has(key) && typeof entry === "string") {
         output.push(entry);
       } else {
-        collectTextBlocks(entry, output);
+        collectPayloads(entry, output);
       }
     }
   }
   return output;
 }
 
-function textsRemainInOrder(original, projected) {
-  const originalTexts = collectTextBlocks(original);
-  const projectedTexts = collectTextBlocks(projected);
+function payloadsRemainInOrder(original, projected) {
+  const originalPayloads = collectPayloads(original);
+  const projectedPayloads = collectPayloads(projected);
   let index = 0;
 
-  for (const text of originalTexts) {
-    while (index < projectedTexts.length && projectedTexts[index] !== text) {
+  for (const payload of originalPayloads) {
+    while (index < projectedPayloads.length && projectedPayloads[index] !== payload) {
       index += 1;
     }
-    if (index === projectedTexts.length) {
+    if (index === projectedPayloads.length) {
       return false;
     }
     index += 1;
@@ -87,7 +96,10 @@ function checkCase(label, original, maxRuns) {
     JSON.stringify(projected.slice(0, info.foldStart)) ===
       JSON.stringify(original.slice(0, info.foldStart));
   const itemCountPreserved = projected.length === original.length;
-  const textPreserved = textsRemainInOrder(original, projected);
+  const textPreserved = payloadsRemainInOrder(original, projected);
+  // An item count that matches while every payload was lost is exactly the
+  // failure the old collector could not see.
+  const payloadCount = collectPayloads(original).length;
   const ok =
     originalRuns === 100 &&
     projectedRuns === expectedRuns &&
@@ -106,17 +118,44 @@ function checkCase(label, original, maxRuns) {
     prefixPreserved,
     itemCountPreserved,
     textPreserved,
+    payloadCount,
+  };
+}
+
+/**
+ * Prove the payload check can actually fail.
+ *
+ * The tool case used to pass because its payloads were never collected. This
+ * case corrupts the payload after projection and asserts the comparison rejects
+ * it, so a future regression to a `text`-only collector fails the self-test.
+ */
+function checkNegativeCase(maxRuns) {
+  const original = toolHistory(10);
+  const projected = projectInput(original, { maxRuns });
+  const tampered = projected.map((item) =>
+    item !== null && typeof item === "object" && item.type === "function_call"
+      ? { ...item, arguments: JSON.stringify({ round: 999 }) }
+      : item,
+  );
+
+  const detected = !payloadsRemainInOrder(original, tampered);
+  return {
+    label: "篡改工具参数必须被发现",
+    ok: detected,
+    detected,
   };
 }
 
 export function runSelfTest(maxRuns = 99) {
   const textCase = checkCase("100 轮纯文本", textHistory(100), maxRuns);
   const toolCase = checkCase("100 轮工具调用", toolHistory(100), maxRuns);
+  const negativeCase = checkNegativeCase(maxRuns);
 
   return {
-    ok: textCase.ok && toolCase.ok,
+    ok: textCase.ok && toolCase.ok && negativeCase.ok,
     maxRuns,
     ranAt: new Date().toISOString(),
     cases: [textCase, toolCase],
+    negative: negativeCase,
   };
 }

@@ -14,6 +14,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxRuns: 99,
   proxyPort: 8787,
   uiPort: 8788,
+  foldEncryptedReasoningWithCall: false,
 });
 
 export class ConfigError extends Error {
@@ -100,6 +101,36 @@ function normalizePort(value, label) {
   return number;
 }
 
+function normalizeBoolean(value, label, fallback) {
+  if (value === undefined || value === null) {
+    return fallback;
+  }
+  if (typeof value !== "boolean") {
+    throw new ConfigError(`${label} 必须是 true 或 false。`);
+  }
+  return value;
+}
+
+/**
+ * Parse a boolean environment variable.
+ *
+ * Environment values arrive as strings, so `1`/`true`/`yes`/`on` are accepted
+ * as true and `0`/`false`/`no`/`off` as false; anything else is rejected rather
+ * than silently treated as false.
+ */
+function parseEnvBoolean(value) {
+  const text = String(value).trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(text)) {
+    return true;
+  }
+  if (["0", "false", "no", "off", ""].includes(text)) {
+    return false;
+  }
+  throw new ConfigError(
+    "LONGRUN_FOLD_ENCRYPTED_REASONING 必须是 true/false（也接受 1/0、yes/no、on/off）。",
+  );
+}
+
 export function validateConfig(input) {
   if (!isPlainObject(input)) {
     throw new ConfigError("配置必须是一个对象。");
@@ -121,6 +152,11 @@ export function validateConfig(input) {
     maxRuns: normalizeMaxRuns(input.maxRuns ?? DEFAULT_CONFIG.maxRuns),
     proxyPort,
     uiPort,
+    foldEncryptedReasoningWithCall: normalizeBoolean(
+      input.foldEncryptedReasoningWithCall,
+      "foldEncryptedReasoningWithCall",
+      DEFAULT_CONFIG.foldEncryptedReasoningWithCall,
+    ),
   };
 }
 
@@ -129,7 +165,12 @@ export function applyConfigPatch(current, patch) {
     throw new ConfigError("提交的配置必须是一个对象。");
   }
 
-  const allowed = new Set(["upstream", "userAgent", "maxRuns"]);
+  const allowed = new Set([
+    "upstream",
+    "userAgent",
+    "maxRuns",
+    "foldEncryptedReasoningWithCall",
+  ]);
   const next = { ...current };
   for (const key of Object.keys(patch)) {
     if (allowed.has(key)) {
@@ -147,6 +188,7 @@ export function publicConfig(config) {
     maxRuns: config.maxRuns,
     proxyPort: config.proxyPort,
     uiPort: config.uiPort,
+    foldEncryptedReasoningWithCall: config.foldEncryptedReasoningWithCall,
   };
 }
 
@@ -166,6 +208,11 @@ function applyEnvironment(config) {
   }
   if (env.LONGRUN_UI_PORT !== undefined) {
     config.uiPort = env.LONGRUN_UI_PORT;
+  }
+  if (env.LONGRUN_FOLD_ENCRYPTED_REASONING !== undefined) {
+    config.foldEncryptedReasoningWithCall = parseEnvBoolean(
+      env.LONGRUN_FOLD_ENCRYPTED_REASONING,
+    );
   }
 }
 
@@ -190,7 +237,14 @@ export async function loadConfig() {
   const merged = {
     ...DEFAULT_CONFIG,
     ...Object.fromEntries(
-      ["upstream", "userAgent", "maxRuns", "proxyPort", "uiPort"]
+      [
+        "upstream",
+        "userAgent",
+        "maxRuns",
+        "proxyPort",
+        "uiPort",
+        "foldEncryptedReasoningWithCall",
+      ]
         .filter((key) => fileConfig[key] !== undefined)
         .map((key) => [key, fileConfig[key]]),
     ),
